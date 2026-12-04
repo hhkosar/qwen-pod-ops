@@ -1,0 +1,45 @@
+name: safety-net
+
+# Runs only while a pod exists. Warns once after 6 hours of billing, and hands
+# the schedule back to pod-retry when the pod disappears.
+#
+# Manual start: gh workflow enable safety-net.yml
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: safety-net
+  cancel-in-progress: false
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Six-hour billing check
+        env:
+          RUNPOD_API_KEY: ${{ secrets.RUNPOD_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: bash scripts/safety-net.sh
+
+      - name: Hand back to the retry loop when the pod is gone
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUNPOD_API_KEY: ${{ secrets.RUNPOD_API_KEY }}
+        run: |
+          STATE=$(bash scripts/pod-state.sh) || exit 0
+          [ "$STATE" = "absent" ] || exit 0
+          echo "pod yok: retry dongusu aciliyor, izleyici durduruluyor"
+          gh workflow enable pod-retry.yml
+          gh workflow disable safety-net.yml

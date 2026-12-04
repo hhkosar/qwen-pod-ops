@@ -3,16 +3,47 @@
 Cloud-side automation for the Qwen-Image 2.1 comic pipeline on RunPod.
 
 The workstation that drives OpenCode is not always on, so pod management moved
-here. GitHub Actions runs every 30 minutes, independent of any local machine.
+here. GitHub Actions runs independent of any local machine.
 
-## What it does
+## Two workflows, one active at a time
 
-| Step | Behaviour |
+| Workflow | When it runs | Job |
+| :--- | :--- | :--- |
+| `pod-retry` | only while **no pod exists** | Try to create `qwen-comic-pod`; on success start the installer |
+| `safety-net` | only while a **pod exists** | Warn once after 6 hours of billing |
+
+Handover is explicit: `pod-retry` enables `safety-net` and disables itself the
+moment a pod exists. `safety-net` does the reverse when the pod disappears. So
+the search really stops once a pod is up — no further API calls, no billed
+minutes, and no way to create a second pod.
+
+If a handover fails, the run turns red (the pod-created Telegram message still
+arrives). Recover with:
+
+```bash
+gh workflow enable pod-retry.yml
+gh workflow disable safety-net.yml
+```
+
+## Behaviour details
+
+`scripts/retry.sh`
+
+| State | Result |
 | :--- | :--- |
-| `scripts/retry.sh` | Tries to create `qwen-comic-pod` (EU-RO-1, COMMUNITY, 1x RTX 4090, CUDA 13.2). `400 no capacity` exits quietly; an existing pod short-circuits the run; on success it waits for `RUNNING`, pushes `setup_comfyui.sh` into the pod and starts it detached. |
-| `scripts/safety-net.sh` | Alerts once when the pod has been `RUNNING` for 6+ hours, since the idle auto-stop automation is paused during testing. Marker file `/workspace/.alert_sent` keeps it to one alert per pod. |
+| No pod, capacity missing (`400`) | exits 0 quietly, next run tries again |
+| No pod, queued (`202`) | Telegram note, a later run finds the pod by name |
+| Pod `RUNNING`, installer not started | pushes `setup_comfyui.sh` inline, starts it with `nohup` |
+| Pod `RUNNING`, installer running | prints `ALREADY`, does nothing |
+| Pod `RUNNING`, log contains `=== bitti` | one Telegram "setup complete" message |
+| Pod `EXITED` / `ERROR` | logs only, never creates a replacement |
 
-Both report to Telegram.
+The duplicate-start guard lives **inside the pod** (`/workspace/.setup_started`
+holds the installer PID), so two overlapping runs cannot start it twice.
+
+`scripts/safety-net.sh` keys on the pod's `createdAt`. It alerts once per pod
+lifetime; the marker `/workspace/.alert_sent` lives on the network volume, so no
+repository state is needed.
 
 ## Required secrets
 
@@ -22,9 +53,12 @@ Both report to Telegram.
 | `TELEGRAM_BOT_TOKEN` | BotFather |
 | `TELEGRAM_CHAT_ID` | Target chat id |
 
+`GITHUB_TOKEN` is provided automatically and only needs `actions: write` for the
+schedule handover.
+
 ## Manual test
 
-Actions → **pod-ops** → **Run workflow** → leave `dry_run` checked.
+Actions → **pod-retry** → **Run workflow** → leave `dry_run` checked.
 
 A dry run validates the API key against `GET /v2/catalog/gpus` and sends a
 Telegram message. It never creates a pod and never costs money.
@@ -36,9 +70,12 @@ Telegram message. It never creates a pod and never costs money.
 - Template: `wgd3p4n4o6` (ComfyUI CUDA 13.0)
 - Installer log inside the pod: `/workspace/setup_comfyui.log`
 
-## Cadence
+## Cadence and quota
 
-`*/30 * * * *`. GitHub cron is best-effort and can lag 5–15 minutes; that is
-irrelevant for capacity hunting. Scheduled workflows are only auto-disabled
-after 60 days of inactivity in **public** repositories, so keep this repo
-private.
+`*/30 * * * *` on both workflows, but only one job actually runs each slot.
+GitHub bills a minimum of one minute per job, so budget ~1440 minutes/month
+against the 2000-minute private repo allowance. Do not add more frequent crons.
+
+GitHub cron is best-effort and can lag 5–15 minutes; that is irrelevant for
+capacity hunting. Scheduled workflows are only auto-disabled after 60 days of
+inactivity in **public** repositories, so keep this repo private.

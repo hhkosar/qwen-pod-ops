@@ -1,11 +1,10 @@
-name: pod-ops
+name: pod-retry
 
-# Runs on GitHub infrastructure, so it keeps working while the workstation is
-# off. Two steps per run: try to create the pod, then run the 6-hour backstop.
+# Capacity hunt. Active only while no pod exists; once a pod is up this
+# workflow hands over to safety-net and disables itself, so no further
+# searches (and no further billed minutes) happen.
 #
-# Cost note: 30-minute cadence = 48 runs/day. GitHub bills a minimum of one
-# minute per job, so budget ~1440 minutes/month against the 2000-minute private
-# repo allowance. Do not add a second 15-minute workflow on top of this.
+# Manual start: gh workflow enable pod-retry.yml
 
 on:
   schedule:
@@ -18,14 +17,15 @@ on:
         default: true
 
 concurrency:
-  group: pod-ops
+  group: pod-retry
   cancel-in-progress: false
 
 permissions:
+  actions: write
   contents: read
 
 jobs:
-  pod-ops:
+  retry:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -39,10 +39,14 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
         run: bash scripts/retry.sh
 
-      - name: Six-hour safety net
-        if: always()
+      - name: Hand over to the watcher once a pod exists
+        if: success()
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUNPOD_API_KEY: ${{ secrets.RUNPOD_API_KEY }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: bash scripts/safety-net.sh
+        run: |
+          STATE=$(bash scripts/pod-state.sh) || exit 0
+          [ "$STATE" = "present" ] || exit 0
+          echo "pod var: izleyici aciliyor, arama durduruluyor"
+          gh workflow enable safety-net.yml
+          gh workflow disable pod-retry.yml
