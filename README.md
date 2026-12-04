@@ -81,14 +81,24 @@ attempt:
 
 1. every `INTERVAL` (30 s) it tries RTX 4090, then RTX 5090, on community cloud,
    with no data centre pinned;
-2. a created pod is checked with `NVIDIA_VISIBLE_DEVICES` and
-   `torch.cuda.is_available()` — community hosts sometimes hand out a pod whose
-   container never receives the GPU (`void`), which bills for nothing;
+2. a created pod is checked over SSH — `NVIDIA_VISIBLE_DEVICES` and
+   `torch.cuda.is_available()`. Community hosts hand out pods whose container
+   never receives a usable GPU, which bill for nothing;
 3. a pod that fails the check is **deleted immediately** and the hunt continues;
 4. the first pod that passes gets the installer and the hunt stops.
 
 A pod stuck before `RUNNING` for `STARTUP_GRACE` (900 s) is deleted too, so it
 cannot block the name forever.
+
+Two things learned the hard way:
+
+- **No global volume at creation.** Hosts answer
+  `failed to mount volumes: not available on this machine` and the container
+  never starts. Models therefore live on the container disk and are lost when
+  the pod is terminated.
+- **exec is unreliable.** On a running container it can answer 409 "container
+  is starting" for ten minutes, so the GPU probe uses SSH (`SSH_KEY` secret) and
+  falls back to exec only when no key is present.
 
 ## Cadence and quota
 

@@ -45,6 +45,7 @@ jobs:
           RUNPOD_API_KEY: ${{ secrets.RUNPOD_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SSH_KEY: ${{ secrets.SSH_KEY }}
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
           MAX_RUNTIME: ${{ inputs.max_runtime || '19800' }}
           INTERVAL: "30"

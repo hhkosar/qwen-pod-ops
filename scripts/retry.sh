@@ -51,6 +51,16 @@ CHUNK=2800
 : "${TELEGRAM_CHAT_ID:?TELEGRAM_CHAT_ID is required}"
 DRY_RUN="${DRY_RUN:-false}"
 
+# GPU verification goes over SSH because the exec endpoint reports "container
+# is starting" even while the container is up. Without a key the script falls
+# back to exec.
+SSH_KEY_FILE=""
+if [ -n "${SSH_KEY:-}" ]; then
+  SSH_KEY_FILE=/tmp/pod_ssh_key
+  printf '%s\n' "$SSH_KEY" > "$SSH_KEY_FILE"
+  chmod 600 "$SSH_KEY_FILE"
+fi
+
 RESP=/tmp/runpod-resp.json
 HTTP=""
 
@@ -92,26 +102,58 @@ exec_stdout() { jq -r '.stdout // ""' /tmp/exec-out.json 2>/dev/null; }
 exec_rc()     { jq -r '.exitCode // "null"' /tmp/exec-out.json 2>/dev/null; }
 
 # gpu_works ID -> 0 CUDA works, 1 no GPU, 2 could not tell
-# A fresh container can take ten minutes to start (image pull), during which
-# exec answers 409. Give it that long before deciding anything.
-gpu_works() {
-  local id="$1" i
+#
+# exec is not trustworthy here: on a running container it answers 409
+# "container is starting" for ten minutes straight. SSH through RunPod's proxy
+# reaches the container as soon as it exists, so that is the primary probe and
+# exec is only a fallback when no key is configured.
+ssh_check() {
+  local id="$1" host
+  api GET "/pods/${id}"
+  host=$(jq -r '.ssh.proxy.command // empty' "$RESP" 2>/dev/null | awk '{print $2}')
+  [ -n "$host" ] || return 3
+
+  local probe='if [ "$NVIDIA_VISIBLE_DEVICES" = "void" ]; then echo GPU_BAD; exit; fi
+python3 -c "import torch;print(\"GPU_OK\" if torch.cuda.is_available() else \"GPU_BAD\")" 2>/dev/null | tail -1'
+  local out
+  out=$(printf '%s\nexit\n' "$probe" | ssh -tt -i "$SSH_KEY_FILE" -o BatchMode=yes \
+          -o StrictHostKeyChecking=no -o ConnectTimeout=15 -o LogLevel=ERROR "$host" 2>/dev/null \
+        | grep -oE 'GPU_OK|GPU_BAD' | head -1)
+  case "$out" in
+    GPU_OK)  return 0 ;;
+    GPU_BAD) return 1 ;;
+    *)       return 3 ;;
+  esac
+}
+
+exec_check() {
+  local id="$1"
   local check='if [ "$NVIDIA_VISIBLE_DEVICES" = "void" ]; then echo NOGPU; exit 1; fi
 python3 -c "import torch;print(1 if torch.cuda.is_available() else 0)" 2>/dev/null | grep -q 1 && exit 0
 echo NOGPU; exit 1'
+  exec_pod "$id" "$check"
+  case "$HTTP" in
+    200)
+      if [ "$(exec_rc)" = "0" ]; then return 0; fi
+      return 1
+      ;;
+    *) return 3 ;;
+  esac
+}
+
+gpu_works() {
+  local id="$1" i rc
   for i in $(seq 1 40); do
-    exec_pod "$id" "$check"
-    case "$HTTP" in
-      200)
-        if [ "$(exec_rc)" = "0" ]; then return 0; fi
-        return 1
-        ;;
-      409)
-        [ $((i % 4)) -eq 0 ] && log "konteyner aciliyor (${i}/40)"
-        sleep 15
-        ;;
-      *)   return 2 ;;   # exec unavailable (403 etc.): cannot tell
+    if [ -n "$SSH_KEY_FILE" ] && [ -f "$SSH_KEY_FILE" ]; then
+      ssh_check "$id"; rc=$?
+    else
+      exec_check "$id"; rc=$?
+    fi
+    case "$rc" in
+      0|1) return "$rc" ;;
     esac
+    [ $((i % 4)) -eq 0 ] && log "konteyner aciliyor (${i}/40)"
+    sleep 15
   done
   return 2
 }
@@ -321,11 +363,10 @@ Konteynere erisilemedi, pod silinmedi. Elle bakin."
     gpu="${GPU_IDS[$idx]}"
     price="${GPU_PRICES[$idx]}"
     BODY=$(jq -n --arg n "$POD_NAME" --arg g "$gpu" --arg t "$TEMPLATE_ID" \
-      --arg v "$GLOBAL_VOLUME_ID" --arg m "$MODELS_DIR" --argjson c "$GPU_CUDA" '{
+      --argjson c "$GPU_CUDA" '{
         name: $n, cloud: "COMMUNITY",
         gpu: { id: $g, count: 1, allowedCudaVersions: $c },
         templateId: $t,
-        mounts: { global: [ { volumeId: $v, path: $m } ] },
         disk: 50, startSsh: true }')
     api POST "/pods" "$BODY"
     log "deneme ${ATTEMPT}: ${gpu} -> HTTP ${HTTP}"
