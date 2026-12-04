@@ -22,6 +22,10 @@ API="https://api.runpod.io/v2"
 POD_NAME="qwen-comic-pod"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+# The exec endpoint caps every argv element at 4096 characters, so the
+# installer travels as base64 split into fixed-size chunks.
+CHUNK=2800
+
 : "${RUNPOD_API_KEY:?RUNPOD_API_KEY is required}"
 : "${TELEGRAM_BOT_TOKEN:?TELEGRAM_BOT_TOKEN is required}"
 : "${TELEGRAM_CHAT_ID:?TELEGRAM_CHAT_ID is required}"
@@ -55,6 +59,18 @@ api() {
 
 err_text() { jq -r '.detail // .message // .title // "?"' "$RESP" 2>/dev/null | head -c 300; }
 
+# exec_pod ID COMMAND -> HTTP status in $HTTP, result JSON in /tmp/exec-out.json
+exec_pod() {
+  jq -n --arg c "$2" '{command: ["sh", "-c", $c], timeoutSeconds: 25}' > /tmp/exec-req.json
+  HTTP=$(curl -sS -o /tmp/exec-out.json -w '%{http_code}' -X POST \
+    -H "Authorization: Bearer ${RUNPOD_API_KEY}" \
+    -H 'Content-Type: application/json' \
+    --data @/tmp/exec-req.json "${API}/pods/$1/exec")
+}
+
+exec_stdout() { jq -r '.stdout // ""' /tmp/exec-out.json 2>/dev/null; }
+exec_rc()     { jq -r '.exitCode // "null"' /tmp/exec-out.json 2>/dev/null; }
+
 # --------------------------------------------------------------- dry run mode
 if [ "$DRY_RUN" = "true" ]; then
   log "DRY RUN: pod olusturulmayacak"
@@ -81,63 +97,82 @@ Pod olusturulmadi, ucret yok."
 fi
 
 # ------------------------------------------------- start the installer in a pod
-# $1 = pod id. The decision is made inside the pod so two overlapping runs
-# cannot start the installer twice.
+# The guard runs inside the pod, so two overlapping workflow runs cannot start
+# the installer twice.
 start_setup() {
-  local id="$1" out code b64
-  b64=$(base64 -w0 "$HERE/setup_comfyui.sh")
-  jq -n --arg c "if grep -q '=== bitti' /workspace/setup_comfyui.log 2>/dev/null; then
+  local id="$1" chunks i n b64
+
+  exec_pod "$id" 'if grep -q "=== bitti" /workspace/setup_comfyui.log 2>/dev/null; then
   if [ -f /workspace/.done_notified ]; then echo DONE; else touch /workspace/.done_notified; echo DONE_FIRST; fi
   exit 0
 fi
 if [ -f /workspace/.setup_started ]; then
-  PID=\$(cat /workspace/.setup_started 2>/dev/null)
-  if [ -n \"\$PID\" ] && kill -0 \"\$PID\" 2>/dev/null; then echo ALREADY; exit 0; fi
+  P=$(cat /workspace/.setup_started 2>/dev/null)
+  if [ -n "$P" ] && kill -0 "$P" 2>/dev/null; then echo ALREADY; exit 0; fi
 fi
-echo ${b64} | base64 -d > /workspace/setup_comfyui.sh
-chmod +x /workspace/setup_comfyui.sh
-nohup bash /workspace/setup_comfyui.sh > /workspace/setup.out 2>&1 &
-echo \$! > /workspace/.setup_started
-echo STARTED" '{command: ["sh", "-c", $c]}' > /tmp/exec.json
+echo CLEAR'
+  local state
+  state=$(exec_stdout)
+  log "durum: ${state:-bos} (exec HTTP ${HTTP})"
 
-  out=$(curl -sS -w '\n%{http_code}' -X POST \
-    -H "Authorization: Bearer ${RUNPOD_API_KEY}" \
-    -H 'Content-Type: application/json' \
-    --data @/tmp/exec.json "${API}/pods/${id}/exec")
-  code=$(printf '%s' "$out" | tail -n1)
-  log "exec -> HTTP ${code}"
-
-  if printf '%s' "$out" | grep -q DONE_FIRST; then
-    log "kurulum tamamlanmis, bildirim gonderiliyor"
+  if printf '%s' "$state" | grep -q DONE_FIRST; then
+    log "kurulum tamamlanmis"
     tg "✅ <b>KURULUM TAMAMLANDI</b>
 Pod: <code>${id}</code>
 Tum model dosyalari indirildi ve boyut kontrolleri gecti.
 ComfyUI henuz baslatilmadi — hazir oldugunda haber verin."
     return 0
   fi
-  if printf '%s' "$out" | grep -q ALREADY; then
-    log "kurulum zaten calisiyor"
+  if printf '%s' "$state" | grep -qE 'DONE|ALREADY'; then
+    log "kurulum zaten tamam veya calisiyor"
     return 0
   fi
-  if printf '%s' "$out" | grep -q 'DONE'; then
-    log "kurulum tamamlanmis"
-    return 0
-  fi
-
-  if [ "$code" != "200" ] && [ "$code" != "201" ] && [ "$code" != "202" ]; then
-    tg "⚠️ <b>POD ACIK AMA KURULUM BASLATILAMADI</b>
-Pod: <code>${id}</code>
-exec HTTP ${code} — pod ucretli calisiyor, elle mudahale gerek.
-<code>$(printf '%s' "$out" | head -c 300)</code>"
+  if [ "$HTTP" != "200" ]; then
+    tg "⚠️ <b>POD'A ERISILEMEDI</b>
+Pod: <code>${id}</code> — exec HTTP ${HTTP}
+Pod ucretli calisiyor, kurulum baslatilamadi. Sonraki tur tekrar deneyecek."
     return 1
   fi
 
-  tg "🚀 <b>KAPASITE YAKALANDI</b>
+  # Ship the installer in <=4096-character pieces.
+  b64=$(base64 -w0 "$HERE/setup_comfyui.sh")
+  n=$(( (${#b64} + CHUNK - 1) / CHUNK ))
+  log "script ${#b64} karakter, ${n} parca"
+  for i in $(seq 0 $((n - 1))); do
+    local part="${b64:$((i * CHUNK)):$CHUNK}"
+    local op=">>"
+    [ "$i" -eq 0 ] && op=">"
+    exec_pod "$id" "printf '%s' '${part}' ${op} /workspace/setup_comfyui.b64"
+    if [ "$HTTP" != "200" ] || [ "$(exec_rc)" != "0" ]; then
+      tg "⚠️ <b>SCRIPT POD'A YAZILAMADI</b>
+Pod: <code>${id}</code> — parca $((i + 1))/${n}, HTTP ${HTTP}, rc $(exec_rc)
+Pod ucretli calisiyor. Sonraki tur tekrar deneyecek."
+      return 1
+    fi
+  done
+
+  exec_pod "$id" 'base64 -d /workspace/setup_comfyui.b64 > /workspace/setup_comfyui.sh || { echo DECODE_FAIL; exit 1; }
+chmod +x /workspace/setup_comfyui.sh
+nohup bash /workspace/setup_comfyui.sh > /workspace/setup.out 2>&1 &
+echo $! > /workspace/.setup_started
+echo STARTED'
+
+  local started
+  started=$(exec_stdout)
+  if printf '%s' "$started" | grep -q STARTED; then
+    log "kurulum baslatildi"
+    tg "🚀 <b>KAPASITE YAKALANDI</b>
 Pod: <code>${id}</code> — qwen-comic-pod, EU-RO-1, RTX 4090
 Kurulum baslatildi (ucretli: \$0.34/saat).
 Log: <code>/workspace/setup_comfyui.log</code>
 Tahmini indirme suresi: 1-2 saat."
-  return 0
+    return 0
+  fi
+
+  tg "⚠️ <b>KURULUM BASLATILAMADI</b>
+Pod: <code>${id}</code> — exec HTTP ${HTTP}, rc $(exec_rc)
+<code>$(printf '%s' "$started" | head -c 200)</code>"
+  return 1
 }
 
 # ------------------------------------------------------- 1. is a pod already up?
@@ -207,6 +242,7 @@ POD_ID=$(jq -r '.id // empty' "$RESP" 2>/dev/null)
 log "pod olusturuldu: ${POD_ID}"
 
 # --------------------------------------------------- 3. wait for RUNNING, start
+POD_STATUS=""
 for i in $(seq 1 30); do
   api GET "/pods/${POD_ID}"
   POD_STATUS=$(jq -r '.status // "unknown"' "$RESP" 2>/dev/null)

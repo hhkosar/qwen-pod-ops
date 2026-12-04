@@ -6,7 +6,7 @@
 # the test phase, so nothing else stops the pod. This check is the backstop.
 #
 # State is kept on the network volume (/workspace/.alert_sent) so repeated runs
-# stay quiet without needing repo state.
+# stay quiet without needing repository state.
 #
 set -uo pipefail
 
@@ -29,19 +29,25 @@ tg() {
     --data-urlencode "text=$1" || log "WARN telegram delivery failed"
 }
 
-api() {
-  local method="$1" path="$2"
-  HTTP=$(curl -sS -o "$RESP" -w '%{http_code}' -X "$method" \
-    -H "Authorization: Bearer ${RUNPOD_API_KEY}" "${API}${path}")
+exec_pod() {
+  jq -n --arg c "$2" '{command: ["sh", "-c", $c], timeoutSeconds: 25}' > /tmp/sn-exec-req.json
+  HTTP=$(curl -sS -o /tmp/sn-exec-out.json -w '%{http_code}' -X POST \
+    -H "Authorization: Bearer ${RUNPOD_API_KEY}" \
+    -H 'Content-Type: application/json' \
+    --data @/tmp/sn-exec-req.json "${API}/pods/$1/exec")
 }
 
-api GET "/pods"
+api() {
+  HTTP=$(curl -sS -o "$RESP" -w '%{http_code}' -X GET \
+    -H "Authorization: Bearer ${RUNPOD_API_KEY}" "${API}$1")
+}
+
+api "/pods"
 [ "$HTTP" = "200" ] || { log "list-pods HTTP ${HTTP}"; exit 0; }
 
 POD=$(jq -r --arg n "$POD_NAME" '
-  (.pods // .items // .) | if type == "array" then . else [] end
-  | map(select((.name // "") == $n)) | .[0] // empty
-  | "\(.id // "?")|\(.status // "?")|\(.createdAt // .created_at // "")"' "$RESP" 2>/dev/null)
+  [.pods[] | select((.name // "") == $n)] | .[0] // empty
+  | "\(.id // "?")|\(.status // "?")|\(.createdAt // "")"' "$RESP" 2>/dev/null)
 
 [ -n "$POD" ] || { log "pod yok"; exit 0; }
 
@@ -56,28 +62,25 @@ AGE=$(( $(date -u +%s) - START ))
 [ "$AGE" -ge "$SIX_HOURS" ] || { log "pod ${AGE}s ayakta, esik altinda"; exit 0; }
 
 # One alert per pod lifetime; the marker lives on the volume.
-MARKER=$(curl -sS -X POST \
-  -H "Authorization: Bearer ${RUNPOD_API_KEY}" \
-  -H 'Content-Type: application/json' \
-  --data '{"command":["sh","-c","test -f /workspace/.alert_sent && echo ALERTED || echo CLEAR"]}' \
-  "${API}/pods/${ID}/exec" 2>/dev/null)
-
-if printf '%s' "$MARKER" | grep -q ALERTED; then
+exec_pod "$ID" 'test -f /workspace/.alert_sent && echo ALERTED || echo CLEAR'
+if [ "$HTTP" != "200" ]; then
+  log "marker kontrolu basarisiz (HTTP ${HTTP}), uyari gonderilmedi"
+  exit 0
+fi
+if jq -r '.stdout // ""' /tmp/sn-exec-out.json 2>/dev/null | grep -q ALERTED; then
   log "bu pod icin uyari daha once gonderildi"
   exit 0
 fi
 
 HOURS=$(( AGE / 3600 ))
+COST=$(awk "BEGIN{printf \"%.2f\", ${HOURS}*0.34}")
 tg "🚨 <b>EMNIYET AGI</b>
 qwen-comic-pod ${HOURS} saattir RUNNING (<code>${ID}</code>).
-Tahmini GPU maliyeti: \$$(awk "BEGIN{printf \"%.2f\", ${HOURS}*0.34}").
+Tahmini GPU maliyeti: \$${COST}.
 comfyui-idle-autostop hala PAUSE durumunda.
 Karar gerek: testler bitti mi? Otomatik durdurma acilsin mi, pod durdurulsun mu?"
 
-curl -sS -o /dev/null -X POST \
-  -H "Authorization: Bearer ${RUNPOD_API_KEY}" \
-  -H 'Content-Type: application/json' \
-  --data '{"command":["sh","-c","touch /workspace/.alert_sent"]}' \
-  "${API}/pods/${ID}/exec" 2>/dev/null || true
+exec_pod "$ID" 'touch /workspace/.alert_sent'
+[ "$HTTP" = "200" ] || log "uyari isareti yazilamadi (HTTP ${HTTP}) — tekrar uyarabilir"
 
 log "uyari gonderildi"
