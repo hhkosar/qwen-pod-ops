@@ -22,6 +22,14 @@ API="https://api.runpod.io/v2"
 POD_NAME="qwen-comic-pod"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+# EU-RO-1 community 4090 hosts only offer CUDA 12.2, which cannot run the
+# CUDA 13.0 template image. The 5000 Ada has 32 GB and CUDA 13.1 hosts.
+GPU_ID="NVIDIA RTX 5000 Ada Generation"
+GPU_CUDA="13.1"
+GPU_PRICE="0.49"
+VOLUME_ID="gj3hldczru"
+TEMPLATE_ID="wgd3p4n4o6"
+
 # The exec endpoint caps every argv element at 4096 characters, so the
 # installer travels as base64 split into fixed-size chunks.
 CHUNK=2800
@@ -82,14 +90,14 @@ HTTP ${HTTP} — API anahtari gecersiz veya yetkisiz.
 Detay: <code>$(err_text)</code>"
     exit 1
   fi
-  AVAIL=$(jq -r '[.gpus[] | select((.id // "") | test("4090"))] | .[0] // {}
+  AVAIL=$(jq -r --arg g "$GPU_ID" '[.gpus[] | select((.id // "") == $g)] | .[0] // {}
     | .availability // "?"' "$RESP" 2>/dev/null)
-  STOCK=$(jq -r '[.gpus[] | select((.id // "") | test("4090"))] | .[0] // {}
+  STOCK=$(jq -r --arg g "$GPU_ID" '[.gpus[] | select((.id // "") == $g)] | .[0] // {}
     | (.cudaVersions // []) | map(select(.available == true) | .version)
     | if length == 0 then "yok" else join(", ") end' "$RESP" 2>/dev/null)
   tg "🧪 <b>DRY RUN BASARILI</b>
 API anahtari gecerli (HTTP 200).
-4090 genel durum: <code>${AVAIL:-?}</code>
+${GPU_ID} durum: <code>${AVAIL:-?}</code>
 Musait CUDA: <code>${STOCK:-?}</code>
 Pod olusturulmadi, ucret yok."
   log "dry run ok"
@@ -162,8 +170,8 @@ echo STARTED'
   if printf '%s' "$started" | grep -q STARTED; then
     log "kurulum baslatildi"
     tg "🚀 <b>KAPASITE YAKALANDI</b>
-Pod: <code>${id}</code> — qwen-comic-pod, EU-RO-1, RTX 4090
-Kurulum baslatildi (ucretli: \$0.34/saat).
+Pod: <code>${id}</code> — ${POD_NAME}, EU-RO-1, ${GPU_ID}
+Kurulum baslatildi (ucretli: \$${GPU_PRICE}/saat).
 Log: <code>/workspace/setup_comfyui.log</code>
 Tahmini indirme suresi: 1-2 saat."
     return 0
@@ -200,14 +208,14 @@ if [ -n "$POD" ]; then
 fi
 
 # ------------------------------------------------------------ 2. create the pod
-read -r -d '' POD_BODY <<'JSON' || true
+read -r -d '' POD_BODY <<JSON || true
 {
-  "name": "qwen-comic-pod",
+  "name": "${POD_NAME}",
   "cloud": "COMMUNITY",
   "dataCenterIds": ["EU-RO-1"],
-  "gpu": { "id": "NVIDIA GeForce RTX 4090", "count": 1, "allowedCudaVersions": ["13.2"] },
-  "templateId": "wgd3p4n4o6",
-  "mounts": { "network": [ { "volumeId": "gj3hldczru", "path": "/workspace" } ] },
+  "gpu": { "id": "${GPU_ID}", "count": 1, "allowedCudaVersions": ["${GPU_CUDA}"] },
+  "templateId": "${TEMPLATE_ID}",
+  "mounts": { "network": [ { "volumeId": "${VOLUME_ID}", "path": "/workspace" } ] },
   "disk": 50,
   "startSsh": true
 }

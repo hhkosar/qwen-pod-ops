@@ -65,10 +65,15 @@ Telegram message. It never creates a pod and never costs money.
 
 ## Resource facts
 
-- Pod: `qwen-comic-pod`, RTX 4090 community, $0.34/hr
+- Pod: `qwen-comic-pod`, RTX 5000 Ada 32 GB, EU-RO-1 community, $0.49/hr
 - Volume: `gj3hldczru` (40 GB, EU-RO-1) mounted at `/workspace`, ~$0.0039/hr
 - Template: `wgd3p4n4o6` (ComfyUI CUDA 13.0)
 - Installer log inside the pod: `/workspace/setup_comfyui.log`
+
+Why not the 4090: EU-RO-1 community 4090 hosts only report CUDA 12.2, and the
+template image is CUDA 13.0, so the scheduler rejects every request with
+`no longer any instances available with the requested specifications`. The
+5000 Ada offers CUDA 13.1 hosts and 32 GB of VRAM for $0.15/hr more.
 
 ## Cadence and quota
 

@@ -12,6 +12,7 @@ set -uo pipefail
 
 API="https://api.runpod.io/v2"
 POD_NAME="qwen-comic-pod"
+GPU_PRICE="0.49"
 SIX_HOURS=21600
 RESP=/tmp/runpod-sn.json
 HTTP=""
@@ -73,7 +74,7 @@ if jq -r '.stdout // ""' /tmp/sn-exec-out.json 2>/dev/null | grep -q ALERTED; th
 fi
 
 HOURS=$(( AGE / 3600 ))
-COST=$(awk "BEGIN{printf \"%.2f\", ${HOURS}*0.34}")
+COST=$(awk "BEGIN{printf \"%.2f\", ${HOURS}*${GPU_PRICE}}")
 tg "🚨 <b>EMNIYET AGI</b>
 qwen-comic-pod ${HOURS} saattir RUNNING (<code>${ID}</code>).
 Tahmini GPU maliyeti: \$${COST}.
