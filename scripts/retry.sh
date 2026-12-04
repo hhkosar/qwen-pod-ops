@@ -18,6 +18,9 @@
 #   INTERVAL        seconds between attempts (default 30)
 #
 set -uo pipefail
+# GitHub runs `bash -e`, which would kill the hunt on the first non-zero exit
+# (a 400 from the API is normal). Errors are handled explicitly below.
+set +e
 
 API="https://api.runpod.io/v2"
 POD_NAME="qwen-comic-pod"
@@ -89,19 +92,24 @@ exec_stdout() { jq -r '.stdout // ""' /tmp/exec-out.json 2>/dev/null; }
 exec_rc()     { jq -r '.exitCode // "null"' /tmp/exec-out.json 2>/dev/null; }
 
 # gpu_works ID -> 0 CUDA works, 1 no GPU, 2 could not tell
+# A fresh container can take ten minutes to start (image pull), during which
+# exec answers 409. Give it that long before deciding anything.
 gpu_works() {
   local id="$1" i
   local check='if [ "$NVIDIA_VISIBLE_DEVICES" = "void" ]; then echo NOGPU; exit 1; fi
 python3 -c "import torch;print(1 if torch.cuda.is_available() else 0)" 2>/dev/null | grep -q 1 && exit 0
 echo NOGPU; exit 1'
-  for i in $(seq 1 24); do
+  for i in $(seq 1 40); do
     exec_pod "$id" "$check"
     case "$HTTP" in
       200)
         if [ "$(exec_rc)" = "0" ]; then return 0; fi
         return 1
         ;;
-      409) sleep 10 ;;   # container still starting
+      409)
+        [ $((i % 4)) -eq 0 ] && log "konteyner aciliyor (${i}/40)"
+        sleep 15
+        ;;
       *)   return 2 ;;   # exec unavailable (403 etc.): cannot tell
     esac
   done
