@@ -22,13 +22,14 @@ API="https://api.runpod.io/v2"
 POD_NAME="qwen-comic-pod"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# EU-RO-1 community 4090 hosts report CUDA 12.2 / 12.8 / 13.0. The template
-# image is CUDA 13.0, so 13.0 is the only match -- asking for 13.2 makes the
-# scheduler answer "no longer any instances available" forever.
+# Capacity is scarce and scattered, so the pod is not pinned to a data centre:
+# the scheduler may place it anywhere. Persistence comes from a region-free
+# global volume (first 100 GB free) mounted at /models.
 GPU_ID="NVIDIA GeForce RTX 4090"
-GPU_CUDA="13.0"
+GPU_CUDA='["13.0", "13.1", "13.2", "13.3", "13.4"]'
 GPU_PRICE="0.34"
-VOLUME_ID="gj3hldczru"
+GLOBAL_VOLUME_ID="cmx9fg7za000007jp6m1bfkrp"
+MODELS_DIR="/models"
 TEMPLATE_ID="wgd3p4n4o6"
 
 # The exec endpoint caps every argv element at 4096 characters, so the
@@ -162,7 +163,7 @@ Pod ucretli calisiyor. Sonraki tur tekrar deneyecek."
 
   exec_pod "$id" 'base64 -d /workspace/setup_comfyui.b64 > /workspace/setup_comfyui.sh || { echo DECODE_FAIL; exit 1; }
 chmod +x /workspace/setup_comfyui.sh
-nohup bash /workspace/setup_comfyui.sh > /workspace/setup.out 2>&1 &
+nohup env MODELS_DIR=${MODELS_DIR} bash /workspace/setup_comfyui.sh > /workspace/setup.out 2>&1 &
 echo $! > /workspace/.setup_started
 echo STARTED'
 
@@ -213,10 +214,9 @@ read -r -d '' POD_BODY <<JSON || true
 {
   "name": "${POD_NAME}",
   "cloud": "COMMUNITY",
-  "dataCenterIds": ["EU-RO-1"],
-  "gpu": { "id": "${GPU_ID}", "count": 1, "allowedCudaVersions": ["${GPU_CUDA}"] },
+  "gpu": { "id": "${GPU_ID}", "count": 1, "allowedCudaVersions": ${GPU_CUDA} },
   "templateId": "${TEMPLATE_ID}",
-  "mounts": { "network": [ { "volumeId": "${VOLUME_ID}", "path": "/workspace" } ] },
+  "mounts": { "global": [ { "volumeId": "${GLOBAL_VOLUME_ID}", "path": "${MODELS_DIR}" } ] },
   "disk": 50,
   "startSsh": true
 }

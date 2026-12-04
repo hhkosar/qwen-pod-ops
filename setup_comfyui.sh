@@ -12,6 +12,7 @@
 set -euo pipefail
 
 COMFY_DIR="${COMFY_DIR:-/workspace/ComfyUI}"
+MODELS_DIR="${MODELS_DIR:-}"   # empty -> models live inside $COMFY_DIR
 LOG="${LOG:-/workspace/setup_comfyui.log}"
 NODE_REPO="https://github.com/leejet/ComfyUI-GGUF"
 HF_BASE="https://huggingface.co/abenzerps/Qwen-Image-2.1-Turbo-Quantized/resolve/main"
@@ -40,7 +41,17 @@ fi
 [ -f "$COMFY_DIR/main.py" ] || die "$COMFY_DIR gecerli bir ComfyUI dizini degil"
 
 mkdir -p "$COMFY_DIR"/custom_nodes
-mkdir -p "$COMFY_DIR"/models/{unet,text_encoders,vae}
+
+# Models can live outside ComfyUI (global volume, survives pods and data
+# centres). ComfyUI still reads them through $COMFY_DIR/models.
+if [ -n "$MODELS_DIR" ]; then
+  mkdir -p "$MODELS_DIR"/{unet,text_encoders,vae}
+  rm -rf "$COMFY_DIR/models"
+  ln -sfn "$MODELS_DIR" "$COMFY_DIR/models"
+  log "modeller disarida: $MODELS_DIR -> $COMFY_DIR/models"
+else
+  mkdir -p "$COMFY_DIR"/models/{unet,text_encoders,vae}
+fi
 
 # ------------------------------------------------------------------ 2. Node
 GGUF_NODE="$COMFY_DIR/custom_nodes/ComfyUI-GGUF"
