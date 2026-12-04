@@ -1,20 +1,28 @@
 name: pod-retry
 
-# Capacity hunt. Active only while no pod exists; once a pod is up this
-# workflow hands over to safety-net and disables itself, so no further
+# Capacity hunt. Active only while no pod exists; once a verified pod is up
+# this workflow hands over to safety-net and disables itself, so no further
 # searches (and no further billed minutes) happen.
+#
+# The script loops internally every 30 seconds for MAX_RUNTIME, because
+# GitHub's cron cannot fire faster than once every 5 minutes and capacity
+# windows are shorter than that.
 #
 # Manual start: gh workflow enable pod-retry.yml
 
 on:
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "0 */6 * * *"
   workflow_dispatch:
     inputs:
       dry_run:
         description: "Dry run: capacity check + Telegram test, never creates a pod"
         type: boolean
         default: true
+      max_runtime:
+        description: "Seconds to keep hunting (default 19800 = 5h30m)"
+        type: string
+        default: "19800"
 
 concurrency:
   group: pod-retry
@@ -27,16 +35,19 @@ permissions:
 jobs:
   retry:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # Must exceed MAX_RUNTIME (5h30m) plus the installer upload.
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
 
-      - name: Retry pod creation
+      - name: Hunt for a working GPU
         env:
           RUNPOD_API_KEY: ${{ secrets.RUNPOD_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
+          MAX_RUNTIME: ${{ inputs.max_runtime || '19800' }}
+          INTERVAL: "30"
         run: bash scripts/retry.sh
 
       - name: Hand over to the watcher once a pod exists

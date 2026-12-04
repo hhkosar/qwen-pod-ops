@@ -70,18 +70,36 @@ Telegram message. It never creates a pod and never costs money.
 - Template: `wgd3p4n4o6` (ComfyUI CUDA 13.0)
 - Installer log inside the pod: `/workspace/setup_comfyui.log`
 
-The CUDA filter must be `13.0`. EU-RO-1 community 4090 hosts report
-`12.2, 12.8, 13.0`; asking for `13.2` makes the scheduler answer "no longer any
-instances available with the requested specifications" even though the catalog
-shows stock. The template image is CUDA 13.0, so 13.0 is also the correct
-match for it.
+The CUDA filter is `13.0`–`13.4`: that is what the ComfyUI template image
+accepts, and it lets the scheduler place the pod on any host in that range.
+
+## How the hunt works
+
+Capacity appears in windows of seconds, and GitHub's cron cannot fire faster
+than once every 5 minutes, so `scripts/retry.sh` is a **loop**, not a single
+attempt:
+
+1. every `INTERVAL` (30 s) it tries RTX 4090, then RTX 5090, on community cloud,
+   with no data centre pinned;
+2. a created pod is checked with `NVIDIA_VISIBLE_DEVICES` and
+   `torch.cuda.is_available()` — community hosts sometimes hand out a pod whose
+   container never receives the GPU (`void`), which bills for nothing;
+3. a pod that fails the check is **deleted immediately** and the hunt continues;
+4. the first pod that passes gets the installer and the hunt stops.
+
+A pod stuck before `RUNNING` for `STARTUP_GRACE` (900 s) is deleted too, so it
+cannot block the name forever.
 
 ## Cadence and quota
 
-`*/30 * * * *` on both workflows, but only one job actually runs each slot.
-GitHub bills a minimum of one minute per job, so budget ~1440 minutes/month
-against the 2000-minute private repo allowance. Do not add more frequent crons.
+One run loops for `MAX_RUNTIME` (default 5h30m) and the cron restarts it every
+6 hours. That is ~330 billed minutes per run, so a private repository's 2000
+free minutes cover only about 6 runs a month. For true 24/7 hunting either make
+the repo public (unlimited minutes) or run the same script locally while the
+workstation is on:
 
-GitHub cron is best-effort and can lag 5–15 minutes; that is irrelevant for
-capacity hunting. Scheduled workflows are only auto-disabled after 60 days of
-inactivity in **public** repositories, so keep this repo private.
+```bash
+MAX_RUNTIME=28800 INTERVAL=30 bash scripts/retry.sh
+```
+
+Never run both at once: two hunters will create two pods.

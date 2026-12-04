@@ -1,20 +1,21 @@
 #!/usr/bin/env bash
 #
-# retry.sh — bring up qwen-comic-pod and start the installer.
+# retry.sh — hunt for a working community GPU and start the installer.
 #
-# Runs on a GitHub Actions runner, so it keeps working while the workstation is
-# off. Designed to be run every 30 minutes and to be safe in every state:
+# Capacity appears in windows of seconds, so this is a loop, not a single
+# attempt: every INTERVAL seconds it tries RTX 4090, then RTX 5090, until a
+# pod is up and verified or MAX_RUNTIME runs out.
 #
-#   no pod yet          -> try to create one
-#   capacity missing    -> exit 0 (green run, try again next time)
-#   pod queued (202)    -> exit 0, a later run picks it up by name
-#   pod RUNNING, no setup -> push the installer and start it
-#   pod RUNNING, setup started -> nothing to do
-#   pod stopped/error   -> nothing to do, log only
+# Community hosts routinely hand out pods whose container never receives the
+# GPU (NVIDIA_VISIBLE_DEVICES=void, cuInit() fails). Such a pod is useless and
+# bills by the hour, so every new pod is verified before it is kept; a dead one
+# is deleted immediately and the hunt continues.
 #
 # Environment:
 #   RUNPOD_API_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID   required
 #   DRY_RUN=true    capacity check + Telegram test, never creates a pod
+#   MAX_RUNTIME     seconds to keep hunting (default 19800 = 5h30m)
+#   INTERVAL        seconds between attempts (default 30)
 #
 set -uo pipefail
 
@@ -25,12 +26,18 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # Capacity is scarce and scattered, so the pod is not pinned to a data centre:
 # the scheduler may place it anywhere. Persistence comes from a region-free
 # global volume (first 100 GB free) mounted at /models.
-GPU_ID="NVIDIA GeForce RTX 4090"
+GPU_IDS=("NVIDIA GeForce RTX 4090" "NVIDIA GeForce RTX 5090")
+GPU_PRICES=("0.34" "0.69")
 GPU_CUDA='["13.0", "13.1", "13.2", "13.3", "13.4"]'
-GPU_PRICE="0.34"
 GLOBAL_VOLUME_ID="cmx9fg7za000007jp6m1bfkrp"
 MODELS_DIR="/models"
 TEMPLATE_ID="wgd3p4n4o6"
+
+MAX_RUNTIME="${MAX_RUNTIME:-19800}"
+INTERVAL="${INTERVAL:-30}"
+
+# A pod that never reaches RUNNING must not block the hunt forever.
+STARTUP_GRACE=900
 
 # The exec endpoint caps every argv element at 4096 characters, so the
 # installer travels as base64 split into fixed-size chunks.
@@ -81,6 +88,46 @@ exec_pod() {
 exec_stdout() { jq -r '.stdout // ""' /tmp/exec-out.json 2>/dev/null; }
 exec_rc()     { jq -r '.exitCode // "null"' /tmp/exec-out.json 2>/dev/null; }
 
+# gpu_works ID -> 0 CUDA works, 1 no GPU, 2 could not tell
+gpu_works() {
+  local id="$1" i
+  local check='if [ "$NVIDIA_VISIBLE_DEVICES" = "void" ]; then echo NOGPU; exit 1; fi
+python3 -c "import torch;print(1 if torch.cuda.is_available() else 0)" 2>/dev/null | grep -q 1 && exit 0
+echo NOGPU; exit 1'
+  for i in $(seq 1 24); do
+    exec_pod "$id" "$check"
+    case "$HTTP" in
+      200)
+        if [ "$(exec_rc)" = "0" ]; then return 0; fi
+        return 1
+        ;;
+      409) sleep 10 ;;   # container still starting
+      *)   return 2 ;;   # exec unavailable (403 etc.): cannot tell
+    esac
+  done
+  return 2
+}
+
+pod_by_name() {
+  api GET "/pods"
+  # Command substitution runs in a subshell, so the HTTP status must travel
+  # inside the output; $HTTP would be empty in the caller.
+  if [ "$HTTP" != "200" ]; then
+    printf '%s|||' "$HTTP"
+    return 0
+  fi
+  local row
+  row=$(jq -r --arg n "$POD_NAME" '
+    [ (.pods // .items // [])[] | select((.name // "") == $n) ] | .[0] // empty
+    | "\(.id // "?")|\(.status // "?")|\(.createdAt // "")|\(.gpu.id // "?")"' "$RESP" 2>/dev/null)
+  printf '%s|%s' "$HTTP" "$row"
+}
+
+terminate() {
+  api DELETE "/pods/$1"
+  log "silindi: $1 (HTTP ${HTTP})"
+}
+
 # --------------------------------------------------------------- dry run mode
 if [ "$DRY_RUN" = "true" ]; then
   log "DRY RUN: pod olusturulmayacak"
@@ -92,16 +139,19 @@ HTTP ${HTTP} — API anahtari gecersiz veya yetkisiz.
 Detay: <code>$(err_text)</code>"
     exit 1
   fi
-  AVAIL=$(jq -r --arg g "$GPU_ID" '[.gpus[] | select((.id // "") == $g)] | .[0] // {}
-    | .availability // "?"' "$RESP" 2>/dev/null)
-  STOCK=$(jq -r --arg g "$GPU_ID" '[.gpus[] | select((.id // "") == $g)] | .[0] // {}
-    | (.cudaVersions // []) | map(select(.available == true) | .version)
-    | if length == 0 then "yok" else join(", ") end' "$RESP" 2>/dev/null)
+  LINES=""
+  for g in "${GPU_IDS[@]}"; do
+    AVAIL=$(jq -r --arg g "$g" '[.gpus[] | select((.id // "") == $g)] | .[0] // {}
+      | .availability // "?"' "$RESP" 2>/dev/null)
+    STOCK=$(jq -r --arg g "$g" '[.gpus[] | select((.id // "") == $g)] | .[0] // {}
+      | (.cudaVersions // []) | map(select(.available == true) | .version)
+      | if length == 0 then "yok" else join(", ") end' "$RESP" 2>/dev/null)
+    LINES="${LINES}${g}: <code>${AVAIL:-?}</code> (CUDA ${STOCK:-?})
+"
+  done
   tg "🧪 <b>DRY RUN BASARILI</b>
 API anahtari gecerli (HTTP 200).
-${GPU_ID} durum: <code>${AVAIL:-?}</code>
-Musait CUDA: <code>${STOCK:-?}</code>
-Pod olusturulmadi, ucret yok."
+${LINES}Pod olusturulmadi, ucret yok."
   log "dry run ok"
   exit 0
 fi
@@ -110,7 +160,7 @@ fi
 # The guard runs inside the pod, so two overlapping workflow runs cannot start
 # the installer twice.
 start_setup() {
-  local id="$1" chunks i n b64
+  local id="$1" gpu="$2" price="$3" chunks i n b64
 
   exec_pod "$id" 'if grep -q "=== bitti" /workspace/setup_comfyui.log 2>/dev/null; then
   if [ -f /workspace/.done_notified ]; then echo DONE; else touch /workspace/.done_notified; echo DONE_FIRST; fi
@@ -128,9 +178,8 @@ echo CLEAR'
   if printf '%s' "$state" | grep -q DONE_FIRST; then
     log "kurulum tamamlanmis"
     tg "✅ <b>KURULUM TAMAMLANDI</b>
-Pod: <code>${id}</code>
-Tum model dosyalari indirildi ve boyut kontrolleri gecti.
-ComfyUI henuz baslatilmadi — hazir oldugunda haber verin."
+Pod: <code>${id}</code> (${gpu})
+Tum model dosyalari indirildi ve boyut kontrolleri gecti."
     return 0
   fi
   if printf '%s' "$state" | grep -qE 'DONE|ALREADY'; then
@@ -140,7 +189,7 @@ ComfyUI henuz baslatilmadi — hazir oldugunda haber verin."
   if [ "$HTTP" != "200" ]; then
     tg "⚠️ <b>POD'A ERISILEMEDI</b>
 Pod: <code>${id}</code> — exec HTTP ${HTTP}
-Pod ucretli calisiyor, kurulum baslatilamadi. Sonraki tur tekrar deneyecek."
+Pod ucretli calisiyor, kurulum baslatilamadi."
     return 1
   fi
 
@@ -155,8 +204,7 @@ Pod ucretli calisiyor, kurulum baslatilamadi. Sonraki tur tekrar deneyecek."
     exec_pod "$id" "printf '%s' '${part}' ${op} /workspace/setup_comfyui.b64"
     if [ "$HTTP" != "200" ] || [ "$(exec_rc)" != "0" ]; then
       tg "⚠️ <b>SCRIPT POD'A YAZILAMADI</b>
-Pod: <code>${id}</code> — parca $((i + 1))/${n}, HTTP ${HTTP}, rc $(exec_rc)
-Pod ucretli calisiyor. Sonraki tur tekrar deneyecek."
+Pod: <code>${id}</code> — parca $((i + 1))/${n}, HTTP ${HTTP}, rc $(exec_rc)"
       return 1
     fi
   done
@@ -172,8 +220,8 @@ echo STARTED'
   if printf '%s' "$started" | grep -q STARTED; then
     log "kurulum baslatildi"
     tg "🚀 <b>KAPASITE YAKALANDI</b>
-Pod: <code>${id}</code> — ${POD_NAME}, EU-RO-1, ${GPU_ID}
-Kurulum baslatildi (ucretli: \$${GPU_PRICE}/saat).
+Pod: <code>${id}</code> — ${POD_NAME}, ${gpu}
+GPU dogrulandi, kurulum baslatildi (ucretli: \$${price}/saat).
 Log: <code>/workspace/setup_comfyui.log</code>
 Tahmini indirme suresi: 1-2 saat."
     return 0
@@ -185,88 +233,148 @@ Pod: <code>${id}</code> — exec HTTP ${HTTP}, rc $(exec_rc)
   return 1
 }
 
-# ------------------------------------------------------- 1. is a pod already up?
-api GET "/pods"
-if [ "$HTTP" != "200" ]; then
-  log "list-pods HTTP ${HTTP}"
-  tg "⚠️ <b>POD LISTESI ALINAMADI</b>
-HTTP ${HTTP} — retry durduruldu.
-Detay: <code>$(err_text)</code>"
-  exit 1
-fi
+# ------------------------------------------------------------------ the hunt
+END=$(( $(date +%s) + MAX_RUNTIME ))
+ATTEMPT=0
 
-POD=$(jq -r --arg n "$POD_NAME" '
-  [.pods[] | select((.name // "") == $n)] | .[0] // empty
-  | "\(.id // "?")|\(.status // "?")"' "$RESP" 2>/dev/null)
+log "av basliyor: ${MAX_RUNTIME}s, ${INTERVAL}s aralik, GPU: ${GPU_IDS[*]}"
 
-if [ -n "$POD" ]; then
-  POD_ID=${POD%%|*}
-  POD_STATUS=${POD#*|}
-  log "pod mevcut: ${POD_ID} (${POD_STATUS})"
-  if [ "$POD_STATUS" = "RUNNING" ]; then
-    start_setup "$POD_ID"
+while [ "$(date +%s)" -lt "$END" ]; do
+  ATTEMPT=$((ATTEMPT + 1))
+
+  POD_ROW=$(pod_by_name)
+  POD_HTTP=${POD_ROW%%|*}
+  POD=${POD_ROW#*|}
+  if [ "$POD_HTTP" != "200" ]; then
+    log "list-pods HTTP ${POD_HTTP} — ${INTERVAL}s sonra tekrar"
+    sleep "$INTERVAL"
+    continue
   fi
-  exit 0
-fi
 
-# ------------------------------------------------------------ 2. create the pod
-read -r -d '' POD_BODY <<JSON || true
-{
-  "name": "${POD_NAME}",
-  "cloud": "COMMUNITY",
-  "gpu": { "id": "${GPU_ID}", "count": 1, "allowedCudaVersions": ${GPU_CUDA} },
-  "templateId": "${TEMPLATE_ID}",
-  "mounts": { "global": [ { "volumeId": "${GLOBAL_VOLUME_ID}", "path": "${MODELS_DIR}" } ] },
-  "disk": 50,
-  "startSsh": true
-}
-JSON
+  if [ -n "$POD" ]; then
+    POD_ID=${POD%%|*}; REST=${POD#*|}
+    POD_STATUS=${REST%%|*}; REST=${REST#*|}
+    POD_CREATED=${REST%%|*}; POD_GPU=${REST#*|}
+    log "pod var: ${POD_ID} (${POD_STATUS}, ${POD_GPU})"
 
-api POST "/pods" "$POD_BODY"
-log "POST /pods -> HTTP ${HTTP}"
+    case "$POD_STATUS" in
+      RUNNING)
+        gpu_works "$POD_ID"
+        case $? in
+          0)
+            log "GPU dogrulandi: ${POD_GPU}"
+            start_setup "$POD_ID" "$POD_GPU" "?"
+            exit 0
+            ;;
+          1)
+            log "GPU YOK (void) — pod siliniyor"
+            tg "🗑 <b>BOZUK POD SILINDI</b>
+Pod: <code>${POD_ID}</code> — ${POD_GPU}
+Konteynere GPU gecirilmemis (<code>NVIDIA_VISIBLE_DEVICES=void</code>).
+Ucret baslamadan silindi, av devam ediyor."
+            terminate "$POD_ID"
+            sleep "$INTERVAL"
+            continue
+            ;;
+          *)
+            log "GPU durumu okunamadi — pod korunuyor"
+            tg "⚠️ <b>GPU DOGRULANAMADI</b>
+Pod: <code>${POD_ID}</code> — ${POD_GPU}
+Konteynere erisilemedi, pod silinmedi. Elle bakin."
+            exit 1
+            ;;
+        esac
+        ;;
+      EXITED|ERROR|TERMINATED)
+        log "olu pod (${POD_STATUS}) — siliniyor"
+        terminate "$POD_ID"
+        sleep "$INTERVAL"
+        continue
+        ;;
+      *)
+        # still provisioning: give it STARTUP_GRACE, then drop it
+        if [ -n "$POD_CREATED" ]; then
+          AGE=$(( $(date +%s) - $(date -d "$POD_CREATED" +%s 2>/dev/null || echo 0) ))
+          if [ "$AGE" -gt "$STARTUP_GRACE" ]; then
+            log "pod ${AGE}s dir acilmadi — siliniyor"
+            terminate "$POD_ID"
+            sleep "$INTERVAL"
+            continue
+          fi
+        fi
+        sleep "$INTERVAL"
+        continue
+        ;;
+    esac
+  fi
 
-if [ "$HTTP" = "400" ] && grep -qi "no longer any instances" "$RESP"; then
-  log "kapasite yok, sonraki tura birakildi"
-  exit 0
-fi
+  # ---- no pod: try each GPU once
+  for idx in "${!GPU_IDS[@]}"; do
+    gpu="${GPU_IDS[$idx]}"
+    price="${GPU_PRICES[$idx]}"
+    BODY=$(jq -n --arg n "$POD_NAME" --arg g "$gpu" --arg t "$TEMPLATE_ID" \
+      --arg v "$GLOBAL_VOLUME_ID" --arg m "$MODELS_DIR" --argjson c "$GPU_CUDA" '{
+        name: $n, cloud: "COMMUNITY",
+        gpu: { id: $g, count: 1, allowedCudaVersions: $c },
+        templateId: $t,
+        mounts: { global: [ { volumeId: $v, path: $m } ] },
+        disk: 50, startSsh: true }')
+    api POST "/pods" "$BODY"
+    log "deneme ${ATTEMPT}: ${gpu} -> HTTP ${HTTP}"
 
-if [ "$HTTP" = "202" ]; then
-  QID=$(jq -r '.id // "?"' "$RESP" 2>/dev/null)
-  log "pod kuyruga alindi: ${QID}"
-  tg "⏳ <b>KUYRUGA ALINDI</b>
-RunPod pod istegini kuyruga aldi (<code>${QID}</code>).
-Kapasite acilinca pod olusacak; sonraki turlar pod'u ismiyle bulup kurulumu baslatacak."
-  exit 0
-fi
+    if [ "$HTTP" = "201" ] || [ "$HTTP" = "202" ]; then
+      NEW_ID=$(jq -r '.id // empty' "$RESP" 2>/dev/null)
+      log "pod olustu: ${NEW_ID} (${gpu}) — GPU dogrulanacak"
+      tg "🎯 <b>POD OLUSTU</b>
+Pod: <code>${NEW_ID}</code> — ${gpu}, \$${price}/saat
+GPU dogrulaniyor; calismazsa otomatik silinecek."
 
-if [ "$HTTP" != "201" ] && [ "$HTTP" != "200" ]; then
-  log "beklenmeyen cevap: $(head -c 400 "$RESP")"
-  tg "❌ <b>POD OLUSTURULAMADI</b>
-HTTP ${HTTP} — kapasite hatasi degil, inceleme gerek.
-<code>$(err_text)</code>"
-  exit 1
-fi
+      ST=""
+      for i in $(seq 1 30); do
+        api GET "/pods/${NEW_ID}"
+        ST=$(jq -r '.status // "unknown"' "$RESP" 2>/dev/null)
+        [ "$ST" = "RUNNING" ] && break
+        case "$ST" in ERROR|EXITED|TERMINATED) break ;; esac
+        sleep 10
+      done
 
-POD_ID=$(jq -r '.id // empty' "$RESP" 2>/dev/null)
-log "pod olusturuldu: ${POD_ID}"
+      if [ "$ST" = "RUNNING" ]; then
+        gpu_works "$NEW_ID"
+        case $? in
+          0)
+            log "GPU dogrulandi: ${gpu}"
+            start_setup "$NEW_ID" "$gpu" "$price"
+            exit 0
+            ;;
+          1)
+            log "GPU YOK (void) — siliniyor"
+            tg "🗑 <b>BOZUK POD SILINDI</b>
+Pod: <code>${NEW_ID}</code> — ${gpu}
+Konteynere GPU gecirilmemis, ucret baslamadan silindi. Av devam ediyor."
+            terminate "$NEW_ID"
+            ;;
+          *)
+            tg "⚠️ <b>GPU DOGRULANAMADI</b>
+Pod: <code>${NEW_ID}</code> — ${gpu}
+Konteynere erisilemedi, pod silinmedi. Elle bakin."
+            exit 1
+            ;;
+        esac
+      else
+        log "pod RUNNING olmadi (${ST}) — siliniyor"
+        terminate "$NEW_ID"
+      fi
+    elif [ "$HTTP" = "400" ] && grep -qi "no longer any instances" "$RESP"; then
+      :
+    else
+      log "beklenmeyen cevap: $(head -c 200 "$RESP")"
+    fi
+  done
 
-# --------------------------------------------------- 3. wait for RUNNING, start
-POD_STATUS=""
-for i in $(seq 1 30); do
-  api GET "/pods/${POD_ID}"
-  POD_STATUS=$(jq -r '.status // "unknown"' "$RESP" 2>/dev/null)
-  log "durum: ${POD_STATUS} (${i}/30)"
-  case "$POD_STATUS" in
-    RUNNING|ERROR|EXITED|TERMINATED) break ;;
-  esac
-  sleep 10
+  sleep "$INTERVAL"
 done
 
-if [ "$POD_STATUS" = "RUNNING" ]; then
-  start_setup "$POD_ID"
-else
-  tg "⚠️ <b>POD OLUSTU AMA RUNNING OLMADI</b>
-Pod: <code>${POD_ID}</code>, son durum: ${POD_STATUS:-?}
-Kurulum baslatilmadi. Sonraki tur tekrar deneyecek."
-  exit 1
-fi
+log "sure doldu, av bitti"
+tg "⏹ <b>AV DURDU</b>
+${MAX_RUNTIME}s boyunca kapasite bulunamadi. Bir sonraki turda tekrar denenecek."
+exit 0
