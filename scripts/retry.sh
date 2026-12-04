@@ -58,7 +58,7 @@ err_text() { jq -r '.detail // .message // .title // "?"' "$RESP" 2>/dev/null | 
 # --------------------------------------------------------------- dry run mode
 if [ "$DRY_RUN" = "true" ]; then
   log "DRY RUN: pod olusturulmayacak"
-  api GET "/catalog/gpus?include=AVAILABILITY"
+  api GET "/catalog/gpus?product=POD&include=AVAILABILITY"
   log "GET /catalog/gpus -> HTTP ${HTTP}"
   if [ "$HTTP" != "200" ]; then
     tg "🔑 <b>RUNPOD AUTH HATASI</b>
@@ -66,16 +66,15 @@ HTTP ${HTTP} — API anahtari gecersiz veya yetkisiz.
 Detay: <code>$(err_text)</code>"
     exit 1
   fi
-  STOCK=$(jq -r '
-    [.gpus[] | select((.id // "") | test("4090"))] | .[0] // {}
-    | (.cudaVersions // []) | map("\(.version)=\(.availability // .stock // "?")") | join(", ")' "$RESP" 2>/dev/null)
-  DC=$(jq -r '
-    [.gpus[] | select((.id // "") | test("4090"))] | .[0] // {}
-    | (.dataCenters // []) | map("\(.id):\(.availability // .stock // "?")") | join(", ")' "$RESP" 2>/dev/null)
+  AVAIL=$(jq -r '[.gpus[] | select((.id // "") | test("4090"))] | .[0] // {}
+    | .availability // "?"' "$RESP" 2>/dev/null)
+  STOCK=$(jq -r '[.gpus[] | select((.id // "") | test("4090"))] | .[0] // {}
+    | (.cudaVersions // []) | map(select(.available == true) | .version)
+    | if length == 0 then "yok" else join(", ") end' "$RESP" 2>/dev/null)
   tg "🧪 <b>DRY RUN BASARILI</b>
 API anahtari gecerli (HTTP 200).
-4090 CUDA: <code>${STOCK:-bilinmiyor}</code>
-DC: <code>${DC:-bilinmiyor}</code>
+4090 genel durum: <code>${AVAIL:-?}</code>
+Musait CUDA: <code>${STOCK:-?}</code>
 Pod olusturulmadi, ucret yok."
   log "dry run ok"
   exit 0
