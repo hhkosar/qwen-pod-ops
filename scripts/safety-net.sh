@@ -12,7 +12,7 @@ set -uo pipefail
 
 API="https://api.runpod.io/v2"
 POD_NAME="qwen-comic-pod"
-GPU_PRICE="0.49"
+GPU_PRICE="0.34"
 SIX_HOURS=21600
 RESP=/tmp/runpod-sn.json
 HTTP=""

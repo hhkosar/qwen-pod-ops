@@ -22,11 +22,12 @@ API="https://api.runpod.io/v2"
 POD_NAME="qwen-comic-pod"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# EU-RO-1 community 4090 hosts only offer CUDA 12.2, which cannot run the
-# CUDA 13.0 template image. The 5000 Ada has 32 GB and CUDA 13.1 hosts.
-GPU_ID="NVIDIA RTX 5000 Ada Generation"
-GPU_CUDA="13.1"
-GPU_PRICE="0.49"
+# EU-RO-1 community 4090 hosts report CUDA 12.2 / 12.8 / 13.0. The template
+# image is CUDA 13.0, so 13.0 is the only match -- asking for 13.2 makes the
+# scheduler answer "no longer any instances available" forever.
+GPU_ID="NVIDIA GeForce RTX 4090"
+GPU_CUDA="13.0"
+GPU_PRICE="0.34"
 VOLUME_ID="gj3hldczru"
 TEMPLATE_ID="wgd3p4n4o6"
 
