@@ -1,0 +1,48 @@
+name: pod-ops
+
+# Runs on GitHub infrastructure, so it keeps working while the workstation is
+# off. Two steps per run: try to create the pod, then run the 6-hour backstop.
+#
+# Cost note: 30-minute cadence = 48 runs/day. GitHub bills a minimum of one
+# minute per job, so budget ~1440 minutes/month against the 2000-minute private
+# repo allowance. Do not add a second 15-minute workflow on top of this.
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run: capacity check + Telegram test, never creates a pod"
+        type: boolean
+        default: true
+
+concurrency:
+  group: pod-ops
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  pod-ops:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Retry pod creation
+        env:
+          RUNPOD_API_KEY: ${{ secrets.RUNPOD_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+        run: bash scripts/retry.sh
+
+      - name: Six-hour safety net
+        if: always()
+        env:
+          RUNPOD_API_KEY: ${{ secrets.RUNPOD_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: bash scripts/safety-net.sh
