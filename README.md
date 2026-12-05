@@ -108,11 +108,14 @@ attempt:
 
 1. every `INTERVAL` (30 s) it tries RTX 4090, then RTX 5090, on community cloud,
    with no data centre pinned;
-2. a created pod is checked over SSH — `NVIDIA_VISIBLE_DEVICES` and
-   `torch.cuda.is_available()`. Community hosts hand out pods whose container
-   never receives a usable GPU, which bill for nothing;
-3. a pod that fails the check is **deleted immediately** and the hunt continues;
-4. the first pod that passes gets the installer and the hunt stops.
+2. a created pod is checked over SSH with `nvidia-smi -L`. Community hosts hand
+   out pods whose container never receives a usable GPU, which bill for nothing;
+3. the check needs **three definite failures after the container has had
+   `GPU_SETTLE` (90 s) to start**. During the first minute the driver is still
+   loading and `NVIDIA_VISIBLE_DEVICES` still reads `void`, so a single early
+   "no GPU" answer deleted healthy pods — 313 of them in one afternoon;
+4. a pod that fails the check is **deleted** and the hunt continues;
+5. the first pod that passes gets the installer and the hunt stops.
 
 A pod stuck before `RUNNING` for `STARTUP_GRACE` (900 s) is deleted too, so it
 cannot block the name forever.

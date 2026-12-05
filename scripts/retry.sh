@@ -56,6 +56,11 @@ INTERVAL="${INTERVAL:-30}"
 # A pod that never reaches RUNNING must not block the hunt forever.
 STARTUP_GRACE=900
 
+# A container's first minute is not evidence: the driver is still loading and
+# NVIDIA_VISIBLE_DEVICES still reads "void" on a perfectly good card. Nothing
+# said before this many seconds counts against the pod.
+GPU_SETTLE=90
+
 # The exec endpoint caps every argv element at 4096 characters, so the
 # installer travels as base64 split into fixed-size chunks.
 CHUNK=2800
@@ -127,46 +132,70 @@ ssh_check() {
   host=$(jq -r '.ssh.proxy.command // empty' "$RESP" 2>/dev/null | awk '{print $2}')
   [ -n "$host" ] || return 3
 
-  local probe='if [ "$NVIDIA_VISIBLE_DEVICES" = "void" ]; then echo GPU_BAD; exit; fi
-python3 -c "import torch;print(\"GPU_OK\" if torch.cuda.is_available() else \"GPU_BAD\")" 2>/dev/null | tail -1'
+  # nvidia-smi is the only trustworthy answer. NVIDIA_VISIBLE_DEVICES reads
+  # "void" for the first minute of a container's life, and torch may not be
+  # installed at all, so neither one proves the GPU is missing.
+  local probe='if ! command -v nvidia-smi >/dev/null 2>&1; then echo PROBE_UNKNOWN; exit; fi
+if [ -n "$(nvidia-smi -L 2>/dev/null | head -3)" ]; then echo PROBE_GPU; else echo PROBE_NONE; fi'
   local out
   out=$(printf '%s\nexit\n' "$probe" | ssh -tt -i "$SSH_KEY_FILE" -o BatchMode=yes \
           -o StrictHostKeyChecking=no -o ConnectTimeout=15 -o LogLevel=ERROR "$host" 2>/dev/null \
-        | grep -oE 'GPU_OK|GPU_BAD' | head -1)
+        | tr -d '\r' | grep -oE 'PROBE_GPU|PROBE_NONE' | head -1)
   case "$out" in
-    GPU_OK)  return 0 ;;
-    GPU_BAD) return 1 ;;
-    *)       return 3 ;;
+    PROBE_GPU)  return 0 ;;
+    PROBE_NONE) return 1 ;;
+    *)          return 3 ;;
   esac
 }
 
 exec_check() {
   local id="$1"
-  local check='if [ "$NVIDIA_VISIBLE_DEVICES" = "void" ]; then echo NOGPU; exit 1; fi
-python3 -c "import torch;print(1 if torch.cuda.is_available() else 0)" 2>/dev/null | grep -q 1 && exit 0
-echo NOGPU; exit 1'
+  local check='if ! command -v nvidia-smi >/dev/null 2>&1; then echo UNKNOWN; exit 3; fi
+if [ -n "$(nvidia-smi -L 2>/dev/null | head -3)" ]; then exit 0; fi
+exit 1'
   exec_pod "$id" "$check"
-  case "$HTTP" in
-    200)
-      if [ "$(exec_rc)" = "0" ]; then return 0; fi
-      return 1
-      ;;
+  [ "$HTTP" = "200" ] || return 3
+  case "$(exec_rc)" in
+    0) return 0 ;;
+    1) return 1 ;;
     *) return 3 ;;
   esac
 }
 
 gpu_works() {
-  local id="$1" i rc
-  for i in $(seq 1 40); do
+  local id="$1" i rc bad=0 created age started podage
+  api GET "/pods/${id}"
+  created=$(jq -r '.createdAt // empty' "$RESP" 2>/dev/null)
+  started=$(date +%s)
+
+  # One "no GPU" answer means nothing; three definite answers after the
+  # container has settled do. Without that, a healthy pod deleted itself in
+  # eight seconds and the hunt reported capacity as broken.
+  for i in $(seq 1 32); do
     if [ -n "$SSH_KEY_FILE" ] && [ -f "$SSH_KEY_FILE" ]; then
       ssh_check "$id"; rc=$?
     else
       exec_check "$id"; rc=$?
     fi
     case "$rc" in
-      0|1) return "$rc" ;;
+      0)
+        log "GPU gorunur (${i}. deneme)"
+        return 0
+        ;;
+      1)
+        bad=$((bad + 1))
+        age=$(( $(date +%s) - started ))
+        if [ -n "$created" ]; then
+          podage=$(( $(date +%s) - $(date -d "$created" +%s 2>/dev/null || echo 0) ))
+          [ "$podage" -gt "$age" ] && age=$podage
+        fi
+        if [ "$age" -gt "$GPU_SETTLE" ] && [ "$bad" -ge 3 ]; then
+          log "GPU yok: ${bad} net cevap, pod ${age}s"
+          return 1
+        fi
+        ;;
     esac
-    [ $((i % 4)) -eq 0 ] && log "konteyner aciliyor (${i}/40)"
+    [ $((i % 4)) -eq 0 ] && log "GPU bekleniyor (${i}/32, net cevapsiz=${bad})"
     sleep 15
   done
   return 2
@@ -374,7 +403,7 @@ while [ "$(date +%s)" -lt "$END" ]; do
             exit 0
             ;;
           1)
-            log "GPU YOK (void) — pod siliniyor"
+            log "GPU YOK (3 net cevap) — pod siliniyor"
             # No Telegram: a rejected pod is routine, not an event the user
             # asked to hear about.
             terminate "$POD_ID"
@@ -450,7 +479,7 @@ Konteynere erisilemedi, pod silinmedi. Elle bakin."
             exit 0
             ;;
           1)
-            log "GPU YOK (void) — siliniyor"
+            log "GPU YOK (3 net cevap) — siliniyor"
             # No Telegram: a rejected pod is routine, not an event the user
             # asked to hear about.
             terminate "$NEW_ID"
