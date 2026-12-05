@@ -50,19 +50,37 @@ python3 train/build_dataset.py --zip      # -> train/out/dataset, train/out/data
 
 ## Run on a pod
 
-```bash
-# once, from the workstation or the workflow runner
-base64 -w0 train/out/dataset.zip | ssh -tt -p PORT root@HOST \
-  'base64 -d > /workspace/dataset.zip && cd /workspace && unzip -q dataset.zip -d dataset'
+`setup_train.sh` runs by itself when the hunter catches a GPU. It installs
+ai-toolkit and prefetches the weights, then writes `=== hazir` and stops —
+training is not started automatically, because the dataset is uploaded by hand.
 
-# on the pod
+```bash
+# 1. from the workstation, once the pod is up (SSH details come in Telegram)
+scp -P <port> -i ~/.ssh/id_ed25519_runpod train/out/dataset.zip root@<host>:/workspace/
+ssh -p <port> -i ~/.ssh/id_ed25519_runpod root@<host> \
+  'cd /workspace && rm -rf dataset && unzip -q dataset.zip -d dataset && ls dataset'
+
+# 2. training, started from here over the exec endpoint
 nohup bash /workspace/train_lora.sh > /workspace/train.log 2>&1 &
+
+# 3. watch it
 tail -f /workspace/train.log
 ```
 
 `train_lora.sh` accepts a subject name to train just one (`train_lora.sh ece`).
 Progress markers in the log: `=== bitti <subject>` per finished subject,
 `=== hepsi bitti` at the end.
+
+The zip unpacks to `dataset/<subject>/<image>.jpg` + `.txt`, which is the layout
+`train_lora.sh` expects. `rm -rf dataset` first, so a re-upload replaces rather
+than merges.
+
+When it is done:
+
+```bash
+scp -P <port> -i ~/.ssh/id_ed25519_runpod \
+  'root@<host>:/workspace/lora/*/*.safetensors' ./loras/
+```
 
 ## What it downloads
 

@@ -13,7 +13,9 @@ set -uo pipefail
 API="https://api.runpod.io/v2"
 POD_NAME="qwen-comic-pod"
 GPU_PRICE="0.34"
-SIX_HOURS=21600
+# a full six-subject training run takes ~6 h, so the first alert must not
+# interrupt it; 10 h means something is genuinely stuck or forgotten.
+ALERT_AFTER=36000
 RESP=/tmp/runpod-sn.json
 HTTP=""
 
@@ -60,7 +62,7 @@ STATUS=${REST%%|*}; CREATED=${REST#*|}
 START=$(date -d "$CREATED" +%s 2>/dev/null || echo "")
 [ -n "$START" ] || { log "createdAt okunamadi: ${CREATED}"; exit 0; }
 AGE=$(( $(date -u +%s) - START ))
-[ "$AGE" -ge "$SIX_HOURS" ] || { log "pod ${AGE}s ayakta, esik altinda"; exit 0; }
+[ "$AGE" -ge "$ALERT_AFTER" ] || { log "pod ${AGE}s ayakta, esik altinda"; exit 0; }
 
 # One alert per pod lifetime; the marker lives on the volume.
 exec_pod "$ID" 'test -f /workspace/.alert_sent && echo ALERTED || echo CLEAR'
@@ -78,8 +80,7 @@ COST=$(awk "BEGIN{printf \"%.2f\", ${HOURS}*${GPU_PRICE}}")
 tg "🚨 <b>EMNIYET AGI</b>
 qwen-comic-pod ${HOURS} saattir RUNNING (<code>${ID}</code>).
 Tahmini GPU maliyeti: \$${COST}.
-comfyui-idle-autostop hala PAUSE durumunda.
-Karar gerek: testler bitti mi? Otomatik durdurma acilsin mi, pod durdurulsun mu?"
+Pod hala ucretli. Egitim bittiyse LoRA'lari indirip pod'u kapat."
 
 exec_pod "$ID" 'touch /workspace/.alert_sent'
 [ "$HTTP" = "200" ] || log "uyari isareti yazilamadi (HTTP ${HTTP}) — tekrar uyarabilir"

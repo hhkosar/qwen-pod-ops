@@ -33,9 +33,9 @@ gh workflow disable safety-net.yml
 | :--- | :--- |
 | No pod, capacity missing (`400`) | exits 0 quietly, next run tries again |
 | No pod, queued (`202`) | Telegram note, a later run finds the pod by name |
-| Pod `RUNNING`, installer not started | pushes `setup_comfyui.sh` inline, starts it with `nohup` |
-| Pod `RUNNING`, installer running | prints `ALREADY`, does nothing |
-| Pod `RUNNING`, log contains `=== bitti` | one Telegram "setup complete" message |
+| Pod `RUNNING`, environment not started | pushes `train/setup_train.sh` and `train/train_lora.sh` inline, starts the first with `nohup`, sends the pod's SSH details |
+| Pod `RUNNING`, environment running | prints `ALREADY`, does nothing |
+| Pod `RUNNING`, log contains `=== hazir` | one Telegram "environment ready" message |
 | Pod `EXITED` / `ERROR` | logs only, never creates a replacement |
 
 The duplicate-start guard lives **inside the pod** (`/workspace/.setup_started`
@@ -50,6 +50,20 @@ repository state is needed.
 `train/` holds the trainer for the comic's six characters. It runs on any
 community GPU with 24 GB — Qwen-Image 2.1 is 6.6 B parameters, 6.75 GB at int8,
 so a 4090 is comfortable and no offloading is needed.
+
+The handover is deliberately manual, because the dataset is NSFW and must not
+land on a third-party host:
+
+1. `pod-retry` catches a GPU, verifies CUDA, ships the trainer and starts the
+   environment install (ai-toolkit + 16 GB of weights).
+2. Telegram sends **one** message: pod id, price, and the pod's **direct** SSH
+   endpoint — the only one that carries scp. Nothing is sent before that, and
+   nothing is sent for pods that were rejected.
+3. You upload the dataset:
+   `scp -P <port> -i ~/.ssh/id_ed25519_runpod lora-datasets.zip <user>@<host>:/workspace/`
+4. Training is started from here over the exec endpoint, once the upload is done.
+5. When the log says `=== hepsi bitti`, you pull `/workspace/lora/*/*.safetensors`
+   with scp and stop the pod.
 
 ```bash
 python3 train/build_dataset.py --zip      # 164 images, 29 MB, captions included
@@ -81,7 +95,7 @@ Telegram message. It never creates a pod and never costs money.
 - Pod: `qwen-comic-pod`, RTX 4090 24 GB, EU-RO-1 community, $0.34/hr
 - Volume: `gj3hldczru` (40 GB, EU-RO-1) mounted at `/workspace`, ~$0.0039/hr
 - Template: `wgd3p4n4o6` (ComfyUI CUDA 13.0)
-- Installer log inside the pod: `/workspace/setup_comfyui.log`
+- Environment log inside the pod: `/workspace/setup_train.log`
 
 The CUDA filter is `13.0`–`13.4`: that is what the ComfyUI template image
 accepts, and it lets the scheduler place the pod on any host in that range.

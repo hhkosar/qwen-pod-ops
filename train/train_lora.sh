@@ -7,8 +7,11 @@
 # The dataset is one folder per subject: images plus a .txt caption each
 # (see build_dataset.py). Output lands in $OUT_DIR/<name>/ and the log gets
 # "=== bitti <char>" per finished subject and "=== hepsi bitti" at the end.
+#
+# setup_train.sh runs first when the environment is not ready yet.
 set -uo pipefail
 
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DATASET_DIR=${DATASET_DIR:-/workspace/dataset}
 OUT_DIR=${OUT_DIR:-/workspace/lora}
 WORK=${WORK:-/workspace/ai-toolkit}
@@ -16,8 +19,19 @@ STEPS=${STEPS:-1600}
 LR=${LR:-1e-4}
 DIM=${DIM:-16}
 WANT=${1:-all}
+PY=$(command -v python || command -v python3)
 
 log() { echo "[$(date -u +%H:%M:%S)] $*"; }
+
+if [ ! -f /workspace/.train_env_ready ]; then
+  log "environment missing, running setup_train.sh"
+  bash "$HERE/setup_train.sh" || { log "setup failed"; exit 1; }
+fi
+
+if [ ! -d "$DATASET_DIR" ] || [ -z "$(ls -A "$DATASET_DIR" 2>/dev/null)" ]; then
+  log "no dataset in ${DATASET_DIR} — upload it first"
+  exit 1
+fi
 
 mkdir -p "$OUT_DIR" || exit 1
 
@@ -32,34 +46,10 @@ else                             OFF=0.50; RES='[512, 768]'
 fi
 log "gpu ${VRAM} MB -> offload ${OFF}, resolutions ${RES}"
 
-# ------------------------------------------------------------------- toolkit
-if [ ! -d "$WORK/.git" ]; then
-  log "cloning ai-toolkit"
-  git clone --depth 1 https://github.com/ostris/ai-toolkit.git "$WORK" || exit 1
-fi
 cd "$WORK" || exit 1
-
-if [ ! -f .aitk_installed ]; then
-  log "installing dependencies"
-  TORCH=$(python -c 'import torch;print(torch.__version__.split("+")[0])' 2>/dev/null)
-  printf 'torch==%s\ntorchvision\ntorchaudio\n' "$TORCH" > /tmp/constraints.txt
-  log "torch kept at ${TORCH}"
-  if ! python -m pip install -q --no-input -c /tmp/constraints.txt -r requirements.txt; then
-    log "full requirements failed, trying the training subset"
-    python -m pip install -q --no-input -c /tmp/constraints.txt \
-      torchao safetensors "transformers==5.5.3" lycoris-lora flatten_json pyyaml oyaml \
-      einops accelerate toml "albumentations==1.4.15" "albucore==0.0.16" pydantic \
-      omegaconf open_clip_torch "timm==1.0.22" prodigyopt python-dotenv bitsandbytes \
-      hf_transfer "optimum-quanto==0.2.4" sentencepiece "huggingface_hub==1.23.0" \
-      "peft==0.18.1" kornia pillow numpy \
-      "git+https://github.com/huggingface/diffusers.git" || { log "install failed"; exit 1; }
-  fi
-  touch .aitk_installed
-fi
-
-# ---------------------------------------------------------------------- config
 mkdir -p config
 
+# ---------------------------------------------------------------------- config
 make_cfg() {
   local char="$1" prompt="$2"
   cat > "config/train_${char}.yaml" <<YAML
@@ -146,7 +136,7 @@ for d in "$DATASET_DIR"/*/; do
 
   log "${char}: training ${STEPS} steps"
   make_cfg "$char" "$prompt"
-  if python run.py "config/train_${char}.yaml"; then
+  if "$PY" run.py "config/train_${char}.yaml"; then
     log "=== bitti ${char}"
   else
     log "=== hata ${char}"

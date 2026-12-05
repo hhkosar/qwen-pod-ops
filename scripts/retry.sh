@@ -206,81 +206,124 @@ ${LINES}Pod olusturulmadi, ucret yok."
   exit 0
 fi
 
-# ------------------------------------------------- start the installer in a pod
-# The guard runs inside the pod, so two overlapping workflow runs cannot start
-# the installer twice.
-start_setup() {
-  local id="$1" gpu="$2" price="$3" chunks i n b64
+# ------------------------------------------------- pod-side environment setup
+# ssh_info ID -> "host|port|user|command"
+#
+# The direct endpoint is the only one that carries scp/rsync: RunPod's proxy
+# answers an interactive shell and nothing else. direct appears a few seconds
+# after RUNNING, so it is polled before falling back to the proxy.
+ssh_info() {
+  local id="$1" i h p u c
+  for i in 1 2 3 4 5 6; do
+    api GET "/pods/${id}"
+    h=$(jq -r '.ssh.direct.host // empty' "$RESP" 2>/dev/null)
+    p=$(jq -r '.ssh.direct.port // empty' "$RESP" 2>/dev/null)
+    u=$(jq -r '.ssh.direct.username // empty' "$RESP" 2>/dev/null)
+    c=$(jq -r '.ssh.direct.command // empty' "$RESP" 2>/dev/null)
+    if [ -n "$h" ]; then printf '%s|%s|%s|%s' "$h" "$p" "$u" "$c"; return 0; fi
+    sleep 5
+  done
+  api GET "/pods/${id}"
+  printf '%s|%s|%s|%s' \
+    "$(jq -r '.ssh.proxy.host // empty' "$RESP" 2>/dev/null)" \
+    "$(jq -r '.ssh.proxy.port // empty' "$RESP" 2>/dev/null)" \
+    "$(jq -r '.ssh.proxy.username // empty' "$RESP" 2>/dev/null)" \
+    "$(jq -r '.ssh.proxy.command // empty' "$RESP" 2>/dev/null)"
+}
 
-  exec_pod "$id" 'if grep -q "=== bitti" /workspace/setup_comfyui.log 2>/dev/null; then
-  if [ -f /workspace/.done_notified ]; then echo DONE; else touch /workspace/.done_notified; echo DONE_FIRST; fi
+# ship POD_ID LOCAL REMOTE -> 0 when REMOTE exists and is executable
+#
+# The exec endpoint caps every argv element at 4096 characters, so the file
+# travels as base64 split into fixed-size chunks.
+ship() {
+  local id="$1" local_file="$2" remote="$3" b64 n i part op
+  b64=$(base64 -w0 "$local_file")
+  n=$(( (${#b64} + CHUNK - 1) / CHUNK ))
+  log "ship $(basename "$local_file"): ${#b64} chars, ${n} chunks"
+  for i in $(seq 0 $((n - 1))); do
+    part="${b64:$((i * CHUNK)):$CHUNK}"
+    op=">>"; [ "$i" -eq 0 ] && op=">"
+    exec_pod "$id" "printf '%s' '${part}' ${op} ${remote}.b64"
+    if [ "$HTTP" != "200" ] || [ "$(exec_rc)" != "0" ]; then
+      log "chunk $((i + 1))/${n} failed (HTTP ${HTTP})"
+      return 1
+    fi
+  done
+  exec_pod "$id" "base64 -d ${remote}.b64 > ${remote} && rm -f ${remote}.b64 && chmod +x ${remote} && echo DECODED"
+  [ "$(exec_stdout)" = "DECODED" ]
+}
+
+# start_setup ID GPU PRICE
+#
+# Ships the two trainer files, starts the environment installer and reports the
+# SSH details the operator needs to upload the dataset. Training is started
+# separately, once the dataset is there.
+start_setup() {
+  local id="$1" gpu="$2" price="$3" state info host port user rest
+
+  # already prepared (a second workflow run found the pod): say so and stop
+  exec_pod "$id" 'if grep -q "=== hazir" /workspace/setup_train.log 2>/dev/null; then
+  if [ -f /workspace/.train_notified ]; then echo DONE; else touch /workspace/.train_notified; echo DONE_FIRST; fi
   exit 0
 fi
-if [ -f /workspace/.setup_started ]; then
-  P=$(cat /workspace/.setup_started 2>/dev/null)
+if [ -f /workspace/.train_setup_started ]; then
+  P=$(cat /workspace/.train_setup_started 2>/dev/null)
   if [ -n "$P" ] && kill -0 "$P" 2>/dev/null; then echo ALREADY; exit 0; fi
 fi
 echo CLEAR'
-  local state
   state=$(exec_stdout)
   log "durum: ${state:-bos} (exec HTTP ${HTTP})"
 
   if printf '%s' "$state" | grep -q DONE_FIRST; then
-    log "kurulum tamamlanmis"
-    tg "✅ <b>KURULUM TAMAMLANDI</b>
+    log "ortam zaten hazir"
+    tg "✅ <b>ORTAM HAZIR</b>
 Pod: <code>${id}</code> (${gpu})
-Tum model dosyalari indirildi ve boyut kontrolleri gecti."
+ai-toolkit kurulu, 16 GB model indirildi."
     return 0
   fi
   if printf '%s' "$state" | grep -qE 'DONE|ALREADY'; then
-    log "kurulum zaten tamam veya calisiyor"
+    log "ortam hazir veya kurulum suruyor"
     return 0
   fi
   if [ "$HTTP" != "200" ]; then
     tg "⚠️ <b>POD'A ERISILEMEDI</b>
 Pod: <code>${id}</code> — exec HTTP ${HTTP}
-Pod ucretli calisiyor, kurulum baslatilamadi."
+Pod ucretli calisiyor, ortam kurulumu baslatilamadi."
     return 1
   fi
 
-  # Ship the installer in <=4096-character pieces.
-  b64=$(base64 -w0 "$HERE/setup_comfyui.sh")
-  n=$(( (${#b64} + CHUNK - 1) / CHUNK ))
-  log "script ${#b64} karakter, ${n} parca"
-  for i in $(seq 0 $((n - 1))); do
-    local part="${b64:$((i * CHUNK)):$CHUNK}"
-    local op=">>"
-    [ "$i" -eq 0 ] && op=">"
-    exec_pod "$id" "printf '%s' '${part}' ${op} /workspace/setup_comfyui.b64"
-    if [ "$HTTP" != "200" ] || [ "$(exec_rc)" != "0" ]; then
-      tg "⚠️ <b>SCRIPT POD'A YAZILAMADI</b>
-Pod: <code>${id}</code> — parca $((i + 1))/${n}, HTTP ${HTTP}, rc $(exec_rc)"
-      return 1
-    fi
-  done
-
-  exec_pod "$id" 'base64 -d /workspace/setup_comfyui.b64 > /workspace/setup_comfyui.sh || { echo DECODE_FAIL; exit 1; }
-chmod +x /workspace/setup_comfyui.sh
-nohup env MODELS_DIR=${MODELS_DIR} bash /workspace/setup_comfyui.sh > /workspace/setup.out 2>&1 &
-echo $! > /workspace/.setup_started
-echo STARTED'
-
-  local started
-  started=$(exec_stdout)
-  if printf '%s' "$started" | grep -q STARTED; then
-    log "kurulum baslatildi"
-    tg "🚀 <b>KAPASITE YAKALANDI</b>
-Pod: <code>${id}</code> — ${POD_NAME}, ${gpu}
-GPU dogrulandi, kurulum baslatildi (ucretli: \$${price}/saat).
-Log: <code>/workspace/setup_comfyui.log</code>
-Tahmini indirme suresi: 1-2 saat."
-    return 0
+  if ! ship "$id" "$HERE/train/setup_train.sh" /workspace/setup_train.sh ||
+     ! ship "$id" "$HERE/train/train_lora.sh" /workspace/train_lora.sh; then
+    tg "⚠️ <b>SCRIPT POD'A YAZILAMADI</b>
+Pod: <code>${id}</code> — HTTP ${HTTP}, rc $(exec_rc)"
+    return 1
   fi
 
-  tg "⚠️ <b>KURULUM BASLATILAMADI</b>
-Pod: <code>${id}</code> — exec HTTP ${HTTP}, rc $(exec_rc)
-<code>$(printf '%s' "$started" | head -c 200)</code>"
-  return 1
+  exec_pod "$id" 'nohup bash /workspace/setup_train.sh > /workspace/setup_train.log 2>&1 &
+echo $! > /workspace/.train_setup_started
+echo STARTED'
+  if [ "$(exec_stdout)" != "STARTED" ]; then
+    tg "⚠️ <b>KURULUM BASLATILAMADI</b>
+Pod: <code>${id}</code> — exec HTTP ${HTTP}, rc $(exec_rc)"
+    return 1
+  fi
+
+  info=$(ssh_info "$id")
+  host=${info%%|*}; rest=${info#*|}
+  port=${rest%%|*}; rest=${rest#*|}
+  user=${rest%%|*}; rest=${rest#*|}
+  log "ssh: ${user}@${host}:${port}"
+
+  tg "🚀 <b>POD HAZIR</b>
+Pod: <code>${id}</code> — ${gpu}, \$${price}/saat
+Eğitim ortamı kuruluyor: ai-toolkit + 16 GB model (~15 dk).
+
+<b>Veri seti yükleme</b>
+<code>scp -P ${port} -i ~/.ssh/id_ed25519_runpod \\
+  lora-datasets.zip ${user}@${host}:/workspace/</code>
+
+Zip yüklenince haber ver, eğitimi başlatayım."
+  return 0
 }
 
 # ------------------------------------------------------------------ the hunt
