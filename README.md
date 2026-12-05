@@ -45,6 +45,19 @@ holds the installer PID), so two overlapping runs cannot start it twice.
 lifetime; the marker `/workspace/.alert_sent` lives on the network volume, so no
 repository state is needed.
 
+## Character LoRA training
+
+`train/` holds the trainer for the comic's six characters. It runs on any
+community GPU with 24 GB — Qwen-Image 2.1 is 6.6 B parameters, 6.75 GB at int8,
+so a 4090 is comfortable and no offloading is needed.
+
+```bash
+python3 train/build_dataset.py --zip      # 164 images, 29 MB, captions included
+```
+
+See [train/README.md](train/README.md) for the pod-side run, the settings that
+matter, and the time and cost estimate (≈ 6 h, ≈ $2 for all six subjects).
+
 ## Required secrets
 
 | Secret | Source |
