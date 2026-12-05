@@ -31,6 +31,20 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # global volume (first 100 GB free) mounted at /models.
 GPU_IDS=("NVIDIA GeForce RTX 4090" "NVIDIA GeForce RTX 5090")
 GPU_PRICES=("0.34" "0.69")
+# CLOUD=SECURE is a one-off: capacity is there, the price is not.
+CLOUD="${CLOUD:-COMMUNITY}"
+# GPU_ONLY=4090 narrows the list to one card, so a failed 4090 cannot quietly
+# turn into a 5090 at twice the price.
+if [ -n "${GPU_ONLY:-}" ]; then
+  _IDS=(); _PRICES=()
+  for _i in "${!GPU_IDS[@]}"; do
+    case "${GPU_IDS[$_i]}" in
+      *"$GPU_ONLY"*) _IDS+=("${GPU_IDS[$_i]}"); _PRICES+=("${GPU_PRICES[$_i]}") ;;
+    esac
+  done
+  GPU_IDS=("${_IDS[@]}"); GPU_PRICES=("${_PRICES[@]}")
+  [ "${#GPU_IDS[@]}" -gt 0 ] || { echo "GPU_ONLY=${GPU_ONLY} matched nothing"; exit 2; }
+fi
 GPU_CUDA='["13.0", "13.1", "13.2", "13.3", "13.4"]'
 GLOBAL_VOLUME_ID="cmx9fg7za000007jp6m1bfkrp"
 MODELS_DIR="/models"
@@ -404,8 +418,8 @@ Konteynere erisilemedi, pod silinmedi. Elle bakin."
     gpu="${GPU_IDS[$idx]}"
     price="${GPU_PRICES[$idx]}"
     BODY=$(jq -n --arg n "$POD_NAME" --arg g "$gpu" --arg t "$TEMPLATE_ID" \
-      --argjson c "$GPU_CUDA" '{
-        name: $n, cloud: "COMMUNITY",
+      --argjson c "$GPU_CUDA" --arg cl "$CLOUD" '{
+        name: $n, cloud: $cl,
         gpu: { id: $g, count: 1, allowedCudaVersions: $c },
         templateId: $t,
         disk: 50, startSsh: true }')
