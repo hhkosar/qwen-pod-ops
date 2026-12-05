@@ -318,10 +318,8 @@ while [ "$(date +%s)" -lt "$END" ]; do
             ;;
           1)
             log "GPU YOK (void) — pod siliniyor"
-            tg "🗑 <b>BOZUK POD SILINDI</b>
-Pod: <code>${POD_ID}</code> — ${POD_GPU}
-Konteynere GPU gecirilmemis (<code>NVIDIA_VISIBLE_DEVICES=void</code>).
-Ucret baslamadan silindi, av devam ediyor."
+            # No Telegram: a rejected pod is routine, not an event the user
+            # asked to hear about.
             terminate "$POD_ID"
             sleep "$INTERVAL"
             continue
@@ -374,9 +372,8 @@ Konteynere erisilemedi, pod silinmedi. Elle bakin."
     if [ "$HTTP" = "201" ] || [ "$HTTP" = "202" ]; then
       NEW_ID=$(jq -r '.id // empty' "$RESP" 2>/dev/null)
       log "pod olustu: ${NEW_ID} (${gpu}) — GPU dogrulanacak"
-      tg "🎯 <b>POD OLUSTU</b>
-Pod: <code>${NEW_ID}</code> — ${gpu}, \$${price}/saat
-GPU dogrulaniyor; calismazsa otomatik silinecek."
+      # No Telegram yet: an unverified pod is not news. The user hears about it
+      # only once the GPU is confirmed and the installer starts.
 
       ST=""
       for i in $(seq 1 30); do
@@ -397,9 +394,8 @@ GPU dogrulaniyor; calismazsa otomatik silinecek."
             ;;
           1)
             log "GPU YOK (void) — siliniyor"
-            tg "🗑 <b>BOZUK POD SILINDI</b>
-Pod: <code>${NEW_ID}</code> — ${gpu}
-Konteynere GPU gecirilmemis, ucret baslamadan silindi. Av devam ediyor."
+            # No Telegram: a rejected pod is routine, not an event the user
+            # asked to hear about.
             terminate "$NEW_ID"
             ;;
           *)
@@ -424,6 +420,6 @@ Konteynere erisilemedi, pod silinmedi. Elle bakin."
 done
 
 log "sure doldu, av bitti"
-tg "⏹ <b>AV DURDU</b>
-${MAX_RUNTIME}s boyunca kapasite bulunamadi. Bir sonraki turda tekrar denenecek."
+# Routine end of a run: the cron restarts it. No Telegram, the user asked for
+# messages only when something actually happens.
 exit 0
